@@ -664,14 +664,19 @@ extern "C" fn api_set_subaudio_rx(code: u16) {
 }
 
 #[inline(never)]
+/// Local speaker only. It used to key the transmitter (rtone_on), bypassing
+/// TXINH, with no way to stop it (tone_off was a stub): TEXT's chime would
+/// have transmitted.
 extern "C" fn api_tone_on(hz_div10: u16) {
     let (app, syst) = (app_ref(), syst_ref());
-    app.radio_mut().rtone_on(syst, hz_div10);
+    app.radio_mut().sidetone_on(syst, hz_div10);
 }
 
 #[inline(never)]
-/// Stubbed to make flash room, like the others marked so: no installed app calls it.
-extern "C" fn api_tone_off() {}
+extern "C" fn api_tone_off() {
+    let (app, syst) = (app_ref(), syst_ref());
+    app.radio_mut().sidetone_off(syst);
+}
 
 #[inline(never)]
 extern "C" fn api_set_speaker(on: bool) {

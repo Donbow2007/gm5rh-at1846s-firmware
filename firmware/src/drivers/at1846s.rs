@@ -664,7 +664,10 @@ impl<'a> Fd6818<'a> {
         let v = self.read_reg(syst, R_TONE_OUT) & 0x0FFF;
         self.write_reg(syst, R_TONE_OUT, v | 0xC000);
         self.tone_active = true;
+        // Beep volume only for the tone: rx_on after it restores af_lo.
+        let rx_volume = self.af_lo;
         self.set_af_out(syst, AfOutState::Beep, true, Modulation::Fm);
+        self.af_lo = rx_volume;
         if key_tx {
             self.tx_on(syst);
         }

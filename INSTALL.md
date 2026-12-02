@@ -78,10 +78,12 @@ Wait for `FLASH COMPLETE`. Then turn the radio off and on **normally** (no butto
 With the radio on at its normal screen and the cable still plugged in:
 
 ```sh
-python3 setup_radio.py PORT skull_logo.rgb565 64 apps
+python3 setup_radio.py PORT ghost_logo.rgb565 64 apps
 ```
 
-This writes the logo and the nine apps, reads each one back to verify it, then restarts the radio. It only writes what has changed, so it's safe to run again.
+This writes the ghost start-up logo and the nine apps, reads each one back to verify it, then restarts the radio. It only writes what has changed, so it's safe to run again.
+
+**Your own start-up picture:** `python3 image_to_logo.py PICTURE.png mylogo` (needs Pillow: `python3 -m pip install pillow`). Check `mylogo_preview.png`, then run the command above with `mylogo.rgb565` in place of `ghost_logo.rgb565`.
 
 ## 6. Unplug the cable
 

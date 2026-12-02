@@ -6,7 +6,7 @@
 //! own (no signal or squelch catch). Never transmits.
 //!
 //! Keys: UP/DOWN step time +/-50 ms (50-500, saved)   1 forward  2 reverse
-//!       3 bounce  4 random  5 band FM/VHF  0 pause
+//!       3 bounce  4 random  5 band FM/VHF  6 find-beep on/off  0 pause
 //!       MENU catch (hold this frequency for 2 s)   EXIT leave
 //!
 //! Settings persist in NOR at CFG_ADDR (a 4 KB sector no other app or tool
@@ -51,6 +51,14 @@ const DWELL_MAX: u16 = 500;
 const DWELL_STEP: u16 = 50;
 const DWELL_DEFAULT: u16 = 200;
 const CATCH_MS: u32 = 2000;
+/// "Found" beep: a short local tone (never transmitted) when the sweep steps
+/// onto a signal. Only on a rising edge, so one station beeps once.
+const BEEP_HZ_DIV10: u16 = 150; // 1500 Hz
+const BEEP_MS: u32 = 40;
+/// fm_status RSSI (0-255) that counts as a station.
+const FM_FOUND_RSSI: u16 = 40;
+/// read_rssi is dBm + 160: -100 dBm.
+const RF_FOUND_RSSI: u16 = 60;
 
 const CFG_ADDR: u32 = 0x1E_F000;
 const CFG_SECTOR: u32 = 4096;
@@ -77,6 +85,8 @@ struct State {
     hold_ms: u32,
     cfg_next: u32,
     save_in_ms: u32,
+    beep: bool,
+    was_strong: bool,
     lfsr: u32,
     rssi: u16,
     redraw_all: bool,
@@ -94,6 +104,8 @@ static mut S: State = State {
     hold_ms: 0,
     cfg_next: 0,
     save_in_ms: 0,
+    beep: true,
+    was_strong: false,
     lfsr: 0xACE1,
     rssi: 0,
     redraw_all: true,
@@ -166,7 +178,8 @@ fn load_cfg(api: &Api, s: &mut State) {
             let d = rec[1] as u16 * DWELL_STEP;
             if rec[0] == CFG_MAGIC && (DWELL_MIN..=DWELL_MAX).contains(&d) {
                 s.dwell = d;
-                s.pattern = pattern_of(rec[2]);
+                s.pattern = pattern_of(rec[2] & 0x7F);
+                s.beep = rec[2] & 0x80 == 0;
                 s.fm = rec[3] != 0;
             }
             off += 4;
@@ -182,7 +195,7 @@ fn save_cfg(api: &Api, s: &mut State) {
     let rec = [
         CFG_MAGIC,
         (s.dwell / DWELL_STEP) as u8,
-        s.pattern as u8,
+        s.pattern as u8 | if s.beep { 0 } else { 0x80 },
         s.fm as u8,
     ];
     (api.nor_write)(CFG_ADDR + s.cfg_next, rec.as_ptr(), 4);
@@ -276,10 +289,26 @@ fn tick(api: &Api, dt_100us: u32) -> AppResult {
     }
     s.elapsed_ms = 0;
     s.rssi = signal(api, s);
+    let strong = s.rssi >= if s.fm { FM_FOUND_RSSI } else { RF_FOUND_RSSI };
+    if s.beep && strong && !s.was_strong {
+        found_beep(api, s);
+    }
+    s.was_strong = strong;
     next_index(s);
     tune(api, s);
     s.redraw = true;
     AppResult::Continue
+}
+
+fn found_beep(api: &Api, s: &State) {
+    (api.tone_on)(BEEP_HZ_DIV10);
+    (api.delay_ms)(BEEP_MS);
+    (api.tone_off)();
+    // tone_off switches the speaker off and the RF chip back to receive.
+    (api.set_speaker)(true);
+    if !s.fm {
+        (api.set_af_out)(true);
+    }
 }
 
 fn key(api: &Api, id: u8, kind: u8) -> AppResult {
@@ -299,6 +328,10 @@ fn key(api: &Api, id: u8, kind: u8) -> AppResult {
         }
         (KIND_SINGLE, KEY_MENU) => s.hold_ms = CATCH_MS,
         (KIND_SINGLE, 0) => s.paused = !s.paused,
+        (KIND_SINGLE, 6) => {
+            s.beep = !s.beep;
+            changed(s);
+        }
         (KIND_SINGLE, 1) => {
             s.pattern = Pattern::Forward;
             changed(s);
@@ -393,6 +426,7 @@ fn draw(api: &Api) -> AppResult {
         Pattern::Random => b"4 RANDOM",
     };
     let x = text(api, 4, 54, pat, GREEN, BLACK, F6);
+    text(api, 118, 54, if s.beep { b"BEEP" } else { b"    " }, GRAY, BLACK, F6);
     if s.paused {
         text(api, x + 10, 54, b"PAUSED", RED, BLACK, F6);
     } else if s.hold_ms > 0 {
