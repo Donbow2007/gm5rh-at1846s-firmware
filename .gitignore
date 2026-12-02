@@ -1,0 +1,11 @@
+local-backups/
+refs/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+dist-5rhl/
+# Not ours to redistribute, or private
+docs/evidence/datasheets/
+docs/evidence/porkfreezer/*.png
+docs/handoff.md

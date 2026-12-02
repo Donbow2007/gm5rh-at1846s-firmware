@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "text1846-proto"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[lib]
+test = true
