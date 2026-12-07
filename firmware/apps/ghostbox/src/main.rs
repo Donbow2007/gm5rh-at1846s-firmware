@@ -2,11 +2,14 @@
 //! (isod89/nova-firmware, ATS Mini) for the 5RH/GM-5RH.
 //!
 //! Sweeps the FM broadcast band through the RDA5807, or the VHF band through
-//! the main RF chip, playing audio at each stop. The sweep never stops on its
-//! own (no signal or squelch catch). Never transmits.
+//! the main RF chip, playing audio as it goes. It skims at a fixed fast rate
+//! (SKIM_MS per step) and, in VOICE mode, stays on each station it lands on
+//! for the hold time, then moves on. Never transmits.
 //!
-//! Keys: UP/DOWN step time +/-50 ms (50-500, saved)   1 forward  2 reverse
-//!       3 bounce  4 random  5 band FM/VHF  6 find-beep on/off  0 pause
+//! Keys: UP/DOWN station hold +/-50 ms (50-500, saved)   1 forward  2 reverse
+//!       3 bounce  4 random  5 band FM/VHF  0 pause
+//!       A/B mode: VOICE (hear the sweep) or BEEP (speaker silent, beep on
+//!       each signal found, like a ghost-hunting meter)
 //!       MENU catch (hold this frequency for 2 s)   EXIT leave
 //!
 //! Settings persist in NOR at CFG_ADDR (a 4 KB sector no other app or tool
@@ -26,12 +29,14 @@ const KEY_MENU: u8 = 12;
 const KEY_EXIT: u8 = 13;
 const KEY_UP: u8 = 14;
 const KEY_DOWN: u8 = 15;
+const KEY_AB: u8 = 17;
 
 const BLACK: u16 = 0x0000;
 const WHITE: u16 = 0xFFFF;
 const GRAY: u16 = 0x8410;
 const GREEN: u16 = 0x07E0;
 const RED: u16 = 0xF800;
+const AMBER: u16 = 0xFD20;
 const HEADER: u16 = 0x3008;
 const F5: u8 = 0;
 const F6: u8 = 1;
@@ -50,11 +55,19 @@ const DWELL_MIN: u16 = 50;
 const DWELL_MAX: u16 = 500;
 const DWELL_STEP: u16 = 50;
 const DWELL_DEFAULT: u16 = 200;
+/// Skim timing. FM: wait at least FM_SKIM_MIN_MS and for the RDA5807's
+/// tune-complete flag (STC), up to FM_SKIM_MAX_MS, so the signal reading is
+/// for the new frequency. VHF: the AT1846S RSSI needs a fixed settle time.
+const FM_SKIM_MIN_MS: u32 = 45;
+const FM_SKIM_MAX_MS: u32 = 150;
+const RF_SKIM_MS: u32 = 60;
+const FM_STATUS_COMPLETE: u32 = 1 << 0;
+const FM_STATUS_STATION: u32 = 1 << 2;
 const CATCH_MS: u32 = 2000;
 /// "Found" beep: a short local tone (never transmitted) when the sweep steps
 /// onto a signal. Only on a rising edge, so one station beeps once.
 const BEEP_HZ_DIV10: u16 = 150; // 1500 Hz
-const BEEP_MS: u32 = 40;
+const BEEP_MS: u32 = 80;
 /// fm_status RSSI (0-255) that counts as a station.
 const FM_FOUND_RSSI: u16 = 40;
 /// read_rssi is dBm + 160: -100 dBm.
@@ -85,7 +98,8 @@ struct State {
     hold_ms: u32,
     cfg_next: u32,
     save_in_ms: u32,
-    beep: bool,
+    /// BEEP mode: speaker silent except for a beep on each signal found.
+    beep_mode: bool,
     was_strong: bool,
     lfsr: u32,
     rssi: u16,
@@ -104,7 +118,7 @@ static mut S: State = State {
     hold_ms: 0,
     cfg_next: 0,
     save_in_ms: 0,
-    beep: true,
+    beep_mode: false,
     was_strong: false,
     lfsr: 0xACE1,
     rssi: 0,
@@ -149,7 +163,7 @@ fn start_band(api: &Api, s: &mut State) {
         (api.set_holds_rx)(true);
         (api.set_af_out)(true);
     }
-    (api.set_speaker)(true);
+    apply_audio(api, s);
     tune(api, s);
     s.redraw_all = true;
 }
@@ -179,7 +193,7 @@ fn load_cfg(api: &Api, s: &mut State) {
             if rec[0] == CFG_MAGIC && (DWELL_MIN..=DWELL_MAX).contains(&d) {
                 s.dwell = d;
                 s.pattern = pattern_of(rec[2] & 0x7F);
-                s.beep = rec[2] & 0x80 == 0;
+                s.beep_mode = rec[2] & 0x80 != 0;
                 s.fm = rec[3] != 0;
             }
             off += 4;
@@ -195,7 +209,7 @@ fn save_cfg(api: &Api, s: &mut State) {
     let rec = [
         CFG_MAGIC,
         (s.dwell / DWELL_STEP) as u8,
-        s.pattern as u8 | if s.beep { 0 } else { 0x80 },
+        s.pattern as u8 | if s.beep_mode { 0x80 } else { 0 },
         s.fm as u8,
     ];
     (api.nor_write)(CFG_ADDR + s.cfg_next, rec.as_ptr(), 4);
@@ -256,11 +270,25 @@ fn next_index(s: &mut State) {
     };
 }
 
-fn signal(api: &Api, s: &State) -> u16 {
+/// (signal level, station found), or None while the tuner is still settling.
+fn reading(api: &Api, s: &State) -> Option<(u16, bool)> {
     if s.fm {
-        (((api.fm_status)() >> 8) & 0xFF) as u16
+        if s.elapsed_ms < FM_SKIM_MIN_MS {
+            return None;
+        }
+        let st = (api.fm_status)();
+        if st & FM_STATUS_COMPLETE == 0 && s.elapsed_ms < FM_SKIM_MAX_MS {
+            return None;
+        }
+        let rssi = ((st >> 8) & 0xFF) as u16;
+        // The chip's own station flag, or a strong carrier.
+        Some((rssi, st & FM_STATUS_STATION != 0 || rssi >= FM_FOUND_RSSI))
     } else {
-        (api.read_rssi)()
+        if s.elapsed_ms < RF_SKIM_MS {
+            return None;
+        }
+        let rssi = (api.read_rssi)();
+        Some((rssi, rssi >= RF_FOUND_RSSI))
     }
 }
 
@@ -284,31 +312,45 @@ fn tick(api: &Api, dt_100us: u32) -> AppResult {
         return AppResult::Continue;
     }
     s.elapsed_ms += dt;
-    if s.elapsed_ms < s.dwell as u32 {
+    let Some((rssi, strong)) = reading(api, s) else {
         return AppResult::Continue;
-    }
+    };
     s.elapsed_ms = 0;
-    s.rssi = signal(api, s);
-    let strong = s.rssi >= if s.fm { FM_FOUND_RSSI } else { RF_FOUND_RSSI };
-    if s.beep && strong && !s.was_strong {
-        found_beep(api, s);
-    }
+    s.rssi = rssi;
+    // Act once per station: the next steps of the same station stay strong.
+    let found = strong && !s.was_strong;
     s.was_strong = strong;
+    if found {
+        if s.beep_mode {
+            found_beep(api, s);
+        } else {
+            // VOICE: stay on the station for the hold time, then move on.
+            s.hold_ms = s.dwell as u32;
+            s.redraw = true;
+            return AppResult::Continue;
+        }
+    }
     next_index(s);
     tune(api, s);
     s.redraw = true;
     AppResult::Continue
 }
 
+/// VOICE: speaker and RF audio on. BEEP: both off between beeps.
+fn apply_audio(api: &Api, s: &State) {
+    let on = !s.beep_mode;
+    if !s.fm {
+        (api.set_af_out)(on);
+    }
+    (api.set_speaker)(on);
+}
+
 fn found_beep(api: &Api, s: &State) {
     (api.tone_on)(BEEP_HZ_DIV10);
     (api.delay_ms)(BEEP_MS);
-    (api.tone_off)();
     // tone_off switches the speaker off and the RF chip back to receive.
-    (api.set_speaker)(true);
-    if !s.fm {
-        (api.set_af_out)(true);
-    }
+    (api.tone_off)();
+    apply_audio(api, s);
 }
 
 fn key(api: &Api, id: u8, kind: u8) -> AppResult {
@@ -328,8 +370,10 @@ fn key(api: &Api, id: u8, kind: u8) -> AppResult {
         }
         (KIND_SINGLE, KEY_MENU) => s.hold_ms = CATCH_MS,
         (KIND_SINGLE, 0) => s.paused = !s.paused,
-        (KIND_SINGLE, 6) => {
-            s.beep = !s.beep;
+        (KIND_SINGLE, KEY_AB) => {
+            s.beep_mode = !s.beep_mode;
+            s.was_strong = false;
+            apply_audio(api, s);
             changed(s);
         }
         (KIND_SINGLE, 1) => {
@@ -388,7 +432,7 @@ fn draw(api: &Api) -> AppResult {
         (api.fill_rect)(0, 0, 160, 12, HEADER);
         text(api, 2, 2, b"GHOST BOX", WHITE, HEADER, F6);
         text(api, 100, 2, if s.fm { b"FM BAND" } else { b"VHF RF " }, GRAY, HEADER, F6);
-        text(api, 4, 92, b"STEP", GRAY, BLACK, F6);
+        text(api, 4, 92, b"HOLD", GRAY, BLACK, F6);
         text(api, 4, 104, b"UP/DN", GRAY, BLACK, F5);
         s.redraw_all = false;
         s.redraw = true;
@@ -426,7 +470,7 @@ fn draw(api: &Api) -> AppResult {
         Pattern::Random => b"4 RANDOM",
     };
     let x = text(api, 4, 54, pat, GREEN, BLACK, F6);
-    text(api, 118, 54, if s.beep { b"BEEP" } else { b"    " }, GRAY, BLACK, F6);
+    text(api, 118, 54, if s.beep_mode { b"BEEP " } else { b"VOICE" }, AMBER, BLACK, F6);
     if s.paused {
         text(api, x + 10, 54, b"PAUSED", RED, BLACK, F6);
     } else if s.hold_ms > 0 {

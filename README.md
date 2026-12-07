@@ -32,8 +32,10 @@ The firmware starts with transmit **off** (`TXINH` on, `FLOCK` = FCC HAM). Follo
 |---|---|
 | FM receive, wide/narrow, channels, VFO, scanning, bands | Works |
 | Squelch, using the chip's own squelch result (same as stock) | Works |
+| Battery bars, using the radio's factory levels (same as stock) | Works |
+| Beeps (apps, Ghost Box), using the stock loopback routing | Works |
 | Factory calibration (PA, squelch, volume, crystal), read from the radio's own storage | Works (receive) |
-| CTCSS/DCS receive | Implemented; on-air check pending |
+| CTCSS/DCS receive | Matches stock (register, per-tone thresholds); on-air check pending |
 | Transmit, power levels, CTCSS/DCS transmit | Implemented; **untested** |
 | AM/SSB, voice scrambler, QT scan, frequency counter | **Not possible**: the AT1846S doesn't have them |
 
@@ -43,7 +45,7 @@ The firmware starts with transmit **off** (`TXINH` on, `FLOCK` = FCC HAM). Follo
 |---|---|---|
 | 1 | SETTINGS | Radio and channel settings |
 | 2 | CHANNELS | Channel manager |
-| 3 | **GHOST BOX** | Continuous receive-only sweep of FM broadcast or VHF, in the style of a spirit box. Beeps when it lands on a signal. UP/DOWN sets 50–500 ms per step; 1–4 forward/reverse/bounce/random; 5 FM/VHF; 6 beep on/off; 0 pause; MENU hold 2 s. Settings are remembered |
+| 3 | **GHOST BOX** | Receive-only sweep of FM broadcast or VHF, in the style of a spirit box. It skims quickly and stops on each station it finds; **UP/DOWN** sets how long it stays (50–500 ms). **A/B** switches between **VOICE** (hear the stations) and **BEEP** (silent, beeps on each station found, like a ghost-hunting meter). 1–4 forward/reverse/bounce/random; 5 FM/VHF; 0 pause; MENU hold 2 s. Settings are remembered |
 | 4 | SPECTRUM | Band activity display |
 | 5 | BAND SWEEP | Sweeps a band for activity |
 | 6 | **WEATHER** | NOAA Weather Radio WX1–WX7. Picks the strongest station; UP/DOWN or 1–7 changes station; MENU rescans; **0 = Alert Watch** (mutes and waits for the 1050 Hz alarm tone, then sounds). *Alert Watch is experimental: don't rely on it yet* |

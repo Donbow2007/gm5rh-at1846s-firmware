@@ -70,8 +70,13 @@ const TX_SRC_TONE1: u16 = 0x1000;
 const TX_SRC_TONE12: u16 = 0x3000;
 const TX_SRC_MIC: u16 = 0x4000;
 const R_TONE_OUT: u8 = 0x79;
+/// ctcss1: the tone the chip sends on TX and compares on RX. The stock
+/// firmware writes the RX tone here too (0x08001D2E), not to 0x4D.
 const R_CTCSS_TX: u8 = 0x4A;
-const R_CTCSS_RX: u8 = 0x4D;
+const R_CTCSS1: u8 = 0x4A;
+/// ctcss2: stock sets 55.1 Hz here on RX (0x08001E6A).
+const R_CTCSS2: u8 = 0x4D;
+const CTCSS2_RX_TENTHS: u16 = 551;
 const R_CDCSS_HI: u8 = 0x4B;
 const R_CDCSS_LO: u8 = 0x4C;
 const R_SUB_CTRL: u8 = 0x4E;
@@ -95,6 +100,24 @@ const DTMF_COEFS: [(u8, u16); 16] = [
 ];
 const DCS_CLOCK_WORD: u16 = 0x3480; // 134.4 Hz in 0.01 Hz units
 const DCS_GOLAY_POLY: u16 = 0x0C75;
+
+/// Stock CTCSS detect thresholds (reg 0x5B), table at 0x0800E4D8 in the
+/// 5RH "L" V0.07 image: tones in 0.1 Hz, then the threshold words.
+const CTCSS_THRESH_TONES: [u16; 51] = [
+    630, 670, 693, 719, 744, 770, 797, 825, 854, 885, 915, 948,
+    974, 1000, 1035, 1072, 1109, 1148, 1188, 1230, 1273, 1318, 1365, 1413,
+    1462, 1514, 1567, 1598, 1622, 1655, 1679, 1713, 1738, 1773, 1799, 1835,
+    1862, 1899, 1928, 1966, 1995, 2035, 2065, 2107, 2181, 2257, 2291, 2336,
+    2418, 2503, 2541,
+];
+const CTCSS_THRESH_VALUES: [u16; 52] = [
+    0x1213, 0x0D0D, 0x0D0D, 0x0B0B, 0x0A0A, 0x0A0A, 0x0909, 0x0909, 0x0808, 0x0808,
+    0x0909, 0x0707, 0x0706, 0x0706, 0x0606, 0x0606, 0x0606, 0x0606, 0x0606, 0x0505,
+    0x0505, 0x0505, 0x0504, 0x0404, 0x0404, 0x0404, 0x0403, 0x0302, 0x0302, 0x0302,
+    0x0302, 0x0302, 0x0302, 0x0302, 0x0302, 0x0302, 0x0302, 0x0301, 0x0301, 0x0301,
+    0x0301, 0x0301, 0x0301, 0x0301, 0x0301, 0x0301, 0x0301, 0x0301, 0x0200, 0x0200,
+    0x0200, 0x0200,
+];
 
 const POWER_UP: [(u8, u16); 23] = [
     (0x13, 0xB100), (0x31, 0x0031), (0x33, 0x44A5), (0x34, 0x2B87),
@@ -258,6 +281,8 @@ pub struct Fd6818<'a> {
     r30: u16,
     r1f: u16,
     tone_active: bool,
+    /// Regs 0x57, 0x59, 0x7A saved while a local beep loops back.
+    beep_saved: Option<[u16; 3]>,
     mic_gain_setting: u8,
 }
 
@@ -285,6 +310,7 @@ impl<'a> Fd6818<'a> {
             r30: R30_IDLE,
             r1f: GPIO_INIT,
             tone_active: false,
+            beep_saved: None,
             mic_gain_setting: 0,
         }
     }
@@ -664,6 +690,23 @@ impl<'a> Fd6818<'a> {
         let v = self.read_reg(syst, R_TONE_OUT) & 0x0FFF;
         self.write_reg(syst, R_TONE_OUT, v | 0xC000);
         self.tone_active = true;
+        if !key_tx && self.beep_saved.is_none() {
+            // Local beep, as stock 0x08009028: loop the TX tone back to the
+            // RX audio output (0x57), single-tone mode (0x59, 0x7A). The chip
+            // must be in RX for its audio path to run (it is idle under FM).
+            self.beep_saved = Some([
+                self.read_reg(syst, 0x57),
+                self.read_reg(syst, 0x59),
+                self.read_reg(syst, R_DTMF_CTRL),
+            ]);
+            self.write_reg(syst, 0x59, 0x0751);
+            self.write_reg(syst, 0x57, 0x0017);
+            self.write_reg(syst, R_DTMF_CTRL, 0x604B);
+            if self.r30 & (R30_RX_ON | R30_TX_ON) == 0 {
+                self.r30 |= R30_RX_ON;
+                self.write_r30(syst);
+            }
+        }
         // Beep volume only for the tone: rx_on after it restores af_lo.
         let rx_volume = self.af_lo;
         self.set_af_out(syst, AfOutState::Beep, true, Modulation::Fm);
@@ -678,6 +721,11 @@ impl<'a> Fd6818<'a> {
         self.write_reg(syst, R_TONE2, 0);
         self.set_tx_source(syst, TX_SRC_MIC);
         self.tone_active = false;
+        if let Some([r57, r59, r7a]) = self.beep_saved.take() {
+            self.write_reg(syst, 0x57, r57);
+            self.write_reg(syst, 0x59, r59);
+            self.write_reg(syst, R_DTMF_CTRL, r7a);
+        }
         if was_transmitting {
             self.tx_on(syst);
         } else {
@@ -783,33 +831,52 @@ impl<'a> Fd6818<'a> {
         match sub {
             SubAudio::None => {
                 self.write_reg(syst, R_TX_SRC, mode);
-                self.write_reg(syst, R_CTCSS_RX, 0);
+                self.write_reg(syst, R_CTCSS1, 0);
             }
             SubAudio::Ctcss(tenths_hz) => {
+                // stock 0x08001CEA..0x08001D64
                 self.rx_match = SubaudioMatchBit::Ctcss;
-                self.write_reg(syst, R_CTCSS_RX, (tenths_hz as u32 * 10) as u16);
                 self.write_reg(syst, R_CTCSS_THRESH, Self::ctcss_thresh(tenths_hz));
+                let adj = if tenths_hz >= 2300 {
+                    tenths_hz + 20
+                } else if tenths_hz >= 1650 {
+                    tenths_hz + 10
+                } else {
+                    tenths_hz
+                };
+                self.write_reg(syst, R_CTCSS1, (adj as u32 * 10) as u16);
+                self.write_reg(syst, R_CTCSS2, CTCSS2_RX_TENTHS * 10);
+                let c = self.read_reg(syst, R_SUB_CTRL) & 0x3FFF & !SUB_SEL_MASK;
+                self.write_reg(syst, R_SUB_CTRL, c | SUB_SEL_CTCSS);
                 self.write_reg(syst, R_TX_SRC, mode | 0x0009);
                 let v = self.read_reg(syst, 0x58) & !0x0008;
                 self.write_reg(syst, 0x58, v);
             }
             SubAudio::Dcs { code, inverted } => {
+                // stock 0x08001C88..0x08001D64
                 self.rx_match = if inverted {
                     SubaudioMatchBit::DcsInverted
                 } else {
                     SubaudioMatchBit::DcsNormal
                 };
-                self.write_reg(syst, R_CTCSS_RX, DCS_CLOCK_WORD);
+                self.write_reg(syst, R_CTCSS1, DCS_CLOCK_WORD);
+                self.write_reg(syst, R_CTCSS2, DCS_CLOCK_WORD);
                 self.write_dcs_word(syst, code, inverted);
                 self.write_reg(syst, R_TX_SRC, mode | 0x000A);
+                let c = self.read_reg(syst, R_SUB_CTRL) & !(SUB_SEL_MASK | 0x01C0);
+                self.write_reg(syst, R_SUB_CTRL, c | SUB_SEL_CDCSS);
+                let v = self.read_reg(syst, 0x58) & !0x0008;
+                self.write_reg(syst, 0x58, v);
             }
         }
     }
 
-    /// OpenRTX getCtcssThreshFromTone uses a frequency-dependent threshold;
-    /// stock uses a table at 0x0800E4D8. Approximation pending extraction.
+    /// Stock 0x08001CEA: index = number of table tones <= the tone (so the
+    /// entry after the exact match, as stock does), threshold from the
+    /// parallel table; 52 entries, the last one past the tone list.
     fn ctcss_thresh(tenths_hz: u16) -> u16 {
-        if tenths_hz < 1000 { 0x1010 } else { 0x1818 }
+        let i = CTCSS_THRESH_TONES.iter().take_while(|&&t| t <= tenths_hz).count();
+        CTCSS_THRESH_VALUES[i]
     }
 
     pub fn subaudio_matched(&mut self, syst: &mut SYST) -> bool {

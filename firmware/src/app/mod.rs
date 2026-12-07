@@ -742,18 +742,7 @@ impl<'a> App<'a> {
 
         // Bars still use the instantaneous 8-bit sample for responsiveness
         let raw = (raw12 >> 4) as u8;
-        let t = &self.battery_cal;
-        self.battery_bars = if raw > t[5] {
-            4
-        } else if raw > t[4] {
-            3
-        } else if raw > t[3] {
-            2
-        } else if raw > t[2] {
-            1
-        } else {
-            0
-        };
+        self.battery_bars = battery_bars_from(raw, &self.battery_cal);
     }
 
     pub fn init_battery_samples(&mut self) {
@@ -762,18 +751,7 @@ impl<'a> App<'a> {
         }
         self.battery_sample_idx = 0;
         let raw = (self.battery_samples[3] >> 4) as u8;
-        let t = &self.battery_cal;
-        self.battery_bars = if raw > t[5] {
-            4
-        } else if raw > t[4] {
-            3
-        } else if raw > t[3] {
-            2
-        } else if raw > t[2] {
-            1
-        } else {
-            0
-        };
+        self.battery_bars = battery_bars_from(raw, &self.battery_cal);
     }
 
     pub fn battery_raw12_avg(&self) -> u16 {
@@ -1045,3 +1023,21 @@ impl<'a> App<'a> {
 }
 
 pub(crate) use modes::{band_count, band_label, label_str, menu_row, BAND_NAME};
+
+/// Battery bars from the factory table at NOR 0xF200 (t[0..6], ascending).
+/// The stock 5RH "L" firmware (0x080019EC) treats above t[4] as full and
+/// above t[5] as over-voltage (charger), so a charged battery is full at
+/// t[4], not t[5].
+fn battery_bars_from(raw: u8, t: &[u8; addr::DEV_BATT_LEN]) -> u8 {
+    if raw > t[4] {
+        4
+    } else if raw > t[3] {
+        3
+    } else if raw > t[2] {
+        2
+    } else if raw > t[1] {
+        1
+    } else {
+        0
+    }
+}

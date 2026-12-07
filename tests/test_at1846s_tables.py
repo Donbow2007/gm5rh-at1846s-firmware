@@ -61,3 +61,16 @@ def test_dcs_codeword_matches_programming_guide():
         return (src | (rem << 11)) & 0x7FFFFF
     assert enc(0o023) == 0x763813
     assert "DCS_GOLAY_POLY: u16 = 0x0C75" in DRIVER
+
+
+def test_ctcss_threshold_table_matches_stock():
+    ref = STOCK["ctcss_thresh"]
+    m = re.search(r"const CTCSS_THRESH_TONES:[^=]+=\s*\[(.*?)\];", DRIVER, re.S)
+    assert [int(x) for x in re.findall(r"\d+", m.group(1))] == ref["tones_tenths_hz"]
+    assert rust_const("CTCSS_THRESH_VALUES") == ref["thresholds_reg_0x5B"]
+
+
+def test_rx_ctcss_uses_ctcss1_register():
+    # stock writes the RX tone to 0x4A (ctcss1), and 55.1 Hz to 0x4D
+    assert "const R_CTCSS1: u8 = 0x4A;" in DRIVER
+    assert "R_CTCSS_RX" not in DRIVER
